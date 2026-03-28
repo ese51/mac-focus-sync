@@ -1,0 +1,9 @@
+requests>=2.31.0
+
+# macOS Focus detection (required on macOS, not needed for tests on non-macOS)
+pyobjc-core>=10.0
+pyobjc-framework-Cocoa>=10.0
+pyobjc-framework-Intents>=10.0
+
+# Test dependencies
+pytest>=8.0.0

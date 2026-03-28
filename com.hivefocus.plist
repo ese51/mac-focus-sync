@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hivefocus</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <!-- EDIT: set this to the output of: which python3 -->
+        <string>/usr/local/bin/python3</string>
+        <!-- EDIT: set this to the absolute path of run.py in your clone -->
+        <string>/Users/YOUR_USERNAME/path/to/hivefocus/run.py</string>
+    </array>
+
+    <!-- EDIT: set this to the directory containing run.py (so .env is found) -->
+    <key>WorkingDirectory</key>
+    <string>/Users/YOUR_USERNAME/path/to/hivefocus</string>
+
+    <!-- Start at login, restart if it crashes -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <!-- Throttle restarts: wait 10s before restarting after a crash -->
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+
+    <!-- Redirect stdout/stderr to log files -->
+    <key>StandardOutPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/HiveFocus/hivefocus.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOUR_USERNAME/Library/Logs/HiveFocus/hivefocus.error.log</string>
+
+    <!-- Low-priority background process -->
+    <key>ProcessType</key>
+    <string>Background</string>
+</dict>
+</plist>
