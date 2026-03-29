@@ -6,9 +6,36 @@ Responsibilities:
   - Track last known Focus state.
   - Debounce rapid successive changes (macOS sometimes fires multiple
     notifications in quick succession for one user action).
+  - Detect meaningful state changes:
+      * enabled changed (OFF→ON or ON→OFF)
+      * focus_name changed while Focus remains ON (mode switch)
   - Filter by QUIET_FOCUS_NAMES if configured.
   - Skip duplicate sync calls (same enabled/name as last successful sync).
   - Log clearly: detected state, whether changed, sync result.
+
+State change rules
+------------------
+A sync is considered necessary when:
+
+  1. prev is None (first evaluation after startup) — always emit the baseline.
+  2. enabled changed (ON↔OFF).
+  3. Both prev and current are ON, but the effective focus_name changed.
+     "Effective" means after applying default_focus_name for empty strings.
+
+Rule 3 handles mode switches: Sleep → Do Not Disturb fires a new event even
+though Focus remains enabled throughout.
+
+Focus name tracking
+-------------------
+_last_raw_focus_name always holds the CURRENT effective mode name, updated
+eagerly whenever a state with is_focused=True is received — before any change
+gate or dedup logic.  This helps us consistently detect ON-state mode switches.
+
+Startup baseline
+----------------
+The first evaluated state (prev is None) is always synced, whether Focus is
+ON or OFF.  This allows webhook consumers to know the current state the moment
+HiveFocus starts, without waiting for the next transition.
 """
 
 from __future__ import annotations
@@ -80,8 +107,8 @@ class FocusWatcher:
 
         # State tracking
         self._last_focus_state: Optional[FocusState] = None   # raw macOS state
-        self._last_synced: Optional[SyncPayload] = None        # what we last sent
-        self._last_raw_focus_name: str = ""                    # name when Focus was ON
+        self._last_synced: Optional[SyncPayload] = None        # last successfully sent payload
+        self._last_raw_focus_name: str = ""                    # effective name when Focus is ON
 
         # Debounce
         self._pending_state: Optional[FocusState] = None
@@ -154,15 +181,49 @@ class FocusWatcher:
     # ------------------------------------------------------------------
 
     def _evaluate_and_sync(self, state: FocusState) -> None:
-        """Decide whether to sync this state to the webhook."""
+        """Decide whether to sync this state to the webhook.
+
+        Change detection rules (any of these → emit):
+          1. prev is None  — first evaluation; emit baseline regardless of state.
+          2. enabled changed  — ON↔OFF transition.
+          3. Both ON, effective focus_name changed  — mode switch (e.g. Sleep → DND).
+
+        _last_raw_focus_name is updated eagerly whenever Focus is ON, before any
+        gate logic, so mode-switch detection stays consistent even if an event is
+        filtered or deduped.
+        """
         prev = self._last_focus_state
 
-        # Log every evaluation so we can see what macOS is reporting
-        changed = (prev is None) or (prev.is_focused != state.is_focused)
+        # ── Eagerly track the effective focus name while Focus is ON ──────────
+        # Do this before any gate so that even a mode switch that is ultimately
+        # filtered/deduped still updates the name for the next disable event.
+        if state.is_focused:
+            effective_name = state.focus_name or self._config.default_focus_name
+            self._last_raw_focus_name = effective_name
+
+        # ── Determine whether this is a meaningful change ─────────────────────
+        if prev is None:
+            # First evaluation — always emit so consumers know current state.
+            changed = True
+            change_reason = "initial baseline"
+        elif prev.is_focused != state.is_focused:
+            changed = True
+            change_reason = "enabled changed"
+        elif state.is_focused:
+            # Both ON: check if the effective mode name changed.
+            prev_name = prev.focus_name or self._config.default_focus_name
+            curr_name = state.focus_name or self._config.default_focus_name
+            changed = prev_name != curr_name
+            change_reason = f"mode switch ({prev_name!r} → {curr_name!r})" if changed else ""
+        else:
+            # Both OFF: no change.
+            changed = False
+            change_reason = ""
+
         logger.info(
             "watcher: detected → %s%s",
             state,
-            " [CHANGED]" if changed else " [no change]",
+            f" [CHANGED: {change_reason}]" if changed else " [no change]",
         )
 
         self._last_focus_state = state
@@ -172,12 +233,12 @@ class FocusWatcher:
 
         payload = self._build_payload(state)
 
-        # Dedup: skip if we already successfully sent this exact payload
+        # Dedup: skip if we already successfully sent this exact payload.
         if payload == self._last_synced:
             logger.debug("watcher: payload identical to last sync — skipping")
             return
 
-        # Filter by QUIET_FOCUS_NAMES if configured
+        # Filter by QUIET_FOCUS_NAMES if configured.
         if not self._should_sync(payload):
             logger.info(
                 "watcher: focus_name=%r not in QUIET_FOCUS_NAMES — not syncing",
@@ -207,17 +268,14 @@ class FocusWatcher:
     def _build_payload(self, state: FocusState) -> SyncPayload:
         """Build the sync payload from a FocusState.
 
-        When Focus turns OFF, we replay the previously captured focus name
-        (because isFocused=False carries no name information from macOS).
+        When Focus is ON, use the effective focus name (with default fallback).
+        When Focus is OFF, always send the explicit sentinel value "Off".
         """
         if state.is_focused:
             name = state.focus_name or self._config.default_focus_name
-            self._last_raw_focus_name = name
             return SyncPayload(enabled=True, focus_name=name)
         else:
-            # Replay the name from when Focus turned ON
-            name = self._last_raw_focus_name or self._config.default_focus_name
-            return SyncPayload(enabled=False, focus_name=name)
+            return SyncPayload(enabled=False, focus_name="Off")
 
     def _should_sync(self, payload: SyncPayload) -> bool:
         """Return True if this payload should be synced.

@@ -56,8 +56,13 @@ def _last_sent_payload(client: MagicMock) -> dict:
     return client.send.call_args[0][0]
 
 
+def _all_sent_payloads(client: MagicMock) -> list[dict]:
+    """Return all dict payloads from all client.send() calls in order."""
+    return [call[0][0] for call in client.send.call_args_list]
+
+
 # ---------------------------------------------------------------------------
-# State change detection
+# Basic state change detection
 # ---------------------------------------------------------------------------
 
 class TestStateChangeDetection:
@@ -84,21 +89,11 @@ class TestStateChangeDetection:
         w._evaluate_and_sync(_state(False, ""))
 
         assert client.send.call_count == 2
-        enable_payload = client.send.call_args_list[0][0][0]
-        disable_payload = client.send.call_args_list[1][0][0]
-        assert enable_payload["enabled"] is True
-        assert enable_payload["focus_name"] == "Sleep"
-        assert disable_payload["enabled"] is False
-        assert disable_payload["focus_name"] == "Sleep"  # name carried over from ON state
-
-    def test_disable_carries_previous_focus_name(self):
-        w = _watcher()
-        client = w._client
-        w._evaluate_and_sync(_state(True, "Personal"))
-        w._evaluate_and_sync(_state(False, ""))
-
-        disable_payload = client.send.call_args_list[1][0][0]
-        assert disable_payload["focus_name"] == "Personal"
+        payloads = _all_sent_payloads(client)
+        assert payloads[0]["enabled"] is True
+        assert payloads[0]["focus_name"] == "Sleep"
+        assert payloads[1]["enabled"] is False
+        assert payloads[1]["focus_name"] == "Off"
 
     def test_on_to_off_to_on_syncs_three_times(self):
         w = _watcher()
@@ -114,6 +109,164 @@ class TestStateChangeDetection:
         w._evaluate_and_sync(_state(True, ""))   # no name from macOS
         payload = _last_sent_payload(client)
         assert payload["focus_name"] == "MyFocus"
+
+
+# ---------------------------------------------------------------------------
+# Mode switch (ON → different ON) — the previously broken scenarios
+# ---------------------------------------------------------------------------
+
+class TestModeSwitch:
+    def test_sleep_to_dnd_emits_new_event(self):
+        """Switching from Sleep to DND while Focus stays ON must send a new event."""
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        w._evaluate_and_sync(_state(True, "Do Not Disturb"))
+
+        assert client.send.call_count == 2
+        payloads = _all_sent_payloads(client)
+        assert payloads[0]["enabled"] is True
+        assert payloads[0]["focus_name"] == "Sleep"
+        assert payloads[1]["enabled"] is True
+        assert payloads[1]["focus_name"] == "Do Not Disturb"
+
+    def test_mode_switch_disable_carries_latest_name(self):
+        """After Sleep → DND, turning off must emit the explicit OFF sentinel."""
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        w._evaluate_and_sync(_state(True, "Do Not Disturb"))
+        w._evaluate_and_sync(_state(False, ""))
+
+        assert client.send.call_count == 3
+        payloads = _all_sent_payloads(client)
+        assert payloads[2]["enabled"] is False
+        assert payloads[2]["focus_name"] == "Off"
+
+    def test_full_observed_sequence_off_sleep_dnd_off(self):
+        """Reproduce the exact observed bug sequence: Off→Sleep→DND→Off."""
+        w = _watcher()
+        client = w._client
+
+        w._evaluate_and_sync(_state(False, ""))              # startup: Focus OFF
+        w._evaluate_and_sync(_state(True, "Sleep"))          # Sleep on
+        w._evaluate_and_sync(_state(True, "Do Not Disturb")) # switch to DND
+        w._evaluate_and_sync(_state(False, ""))              # Focus off
+
+        assert client.send.call_count == 4
+        payloads = _all_sent_payloads(client)
+
+        assert payloads[0]["enabled"] is False
+        assert payloads[1]["enabled"] is True
+        assert payloads[1]["focus_name"] == "Sleep"
+        assert payloads[2]["enabled"] is True
+        assert payloads[2]["focus_name"] == "Do Not Disturb"
+        assert payloads[3]["enabled"] is False
+        assert payloads[3]["focus_name"] == "Off"
+
+    def test_multiple_mode_switches_emit_each_change(self):
+        """Work → Sleep → Personal → Work each emit a separate event."""
+        w = _watcher()
+        client = w._client
+        for name in ("Work", "Sleep", "Personal", "Work"):
+            w._evaluate_and_sync(_state(True, name))
+
+        assert client.send.call_count == 4
+        payloads = _all_sent_payloads(client)
+        assert [p["focus_name"] for p in payloads] == ["Work", "Sleep", "Personal", "Work"]
+
+    def test_same_mode_repeated_on_polls_does_not_spam(self):
+        """Repeated polls with same ON+name do not produce duplicate events."""
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        # Simulate 5 more polls reporting the same state
+        for _ in range(5):
+            w._evaluate_and_sync(_state(True, "Sleep"))
+
+        assert client.send.call_count == 1
+
+    def test_mode_switch_then_same_mode_again_no_duplicate(self):
+        """Sleep → Work → Sleep: second Sleep should send (it's different from Work)."""
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        w._evaluate_and_sync(_state(True, "Work"))
+        w._evaluate_and_sync(_state(True, "Sleep"))
+
+        assert client.send.call_count == 3
+        payloads = _all_sent_payloads(client)
+        assert [p["focus_name"] for p in payloads] == ["Sleep", "Work", "Sleep"]
+
+    def test_default_name_used_consistently_for_nameless_switch(self):
+        """Two consecutive empty-name ON states resolve to default_name — treated as same mode."""
+        w = _watcher(config=_config(default_focus_name="Focus"))
+        client = w._client
+        w._evaluate_and_sync(_state(True, ""))  # resolves to "Focus"
+        w._evaluate_and_sync(_state(True, ""))  # same — no change
+        assert client.send.call_count == 1
+
+    def test_name_change_from_empty_to_known_is_a_switch(self):
+        """Empty name (resolves to default) → named mode: treated as a mode switch."""
+        w = _watcher(config=_config(default_focus_name="Focus"))
+        client = w._client
+        w._evaluate_and_sync(_state(True, ""))      # "Focus" (default)
+        w._evaluate_and_sync(_state(True, "Sleep"))  # real name arrived
+
+        assert client.send.call_count == 2
+        payloads = _all_sent_payloads(client)
+        assert payloads[0]["focus_name"] == "Focus"
+        assert payloads[1]["focus_name"] == "Sleep"
+
+    def test_last_name_tracked_even_when_mode_switch_is_filtered(self):
+        """Mode tracking should stay current even if later OFF emits a fixed name."""
+        w = _watcher(config=_config(quiet_focus_names=["Sleep", "Do Not Disturb"]))
+        client = w._client
+
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        w._evaluate_and_sync(_state(True, "Do Not Disturb"))
+        w._evaluate_and_sync(_state(False, ""))
+
+        assert client.send.call_count == 2
+        payloads = _all_sent_payloads(client)
+        assert [p["focus_name"] for p in payloads] == ["Sleep", "Do Not Disturb"]
+
+
+# ---------------------------------------------------------------------------
+# Startup baseline behaviour
+# ---------------------------------------------------------------------------
+
+class TestStartupBaseline:
+    def test_initial_off_state_is_emitted(self):
+        """When Focus is OFF at startup, the baseline OFF event is sent.
+
+        This is intentional: webhook consumers need to know the current state
+        the moment HiveFocus starts, without waiting for the next transition.
+        """
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(False, ""))
+        client.send.assert_called_once()
+        payload = _last_sent_payload(client)
+        assert payload["enabled"] is False
+
+    def test_initial_on_state_is_emitted(self):
+        """When Focus is ON at startup, the baseline ON event is sent."""
+        w = _watcher()
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Work"))
+        client.send.assert_called_once()
+        payload = _last_sent_payload(client)
+        assert payload["enabled"] is True
+        assert payload["focus_name"] == "Work"
+
+    def test_initial_off_uses_off_name(self):
+        """Initial OFF event always uses the explicit OFF sentinel."""
+        w = _watcher(config=_config(default_focus_name="MyApp"))
+        client = w._client
+        w._evaluate_and_sync(_state(False, ""))
+        payload = _last_sent_payload(client)
+        assert payload["focus_name"] == "Off"
 
 
 # ---------------------------------------------------------------------------
@@ -175,7 +328,6 @@ class TestDuplicateSuppression:
 class TestMonitorOnlyMode:
     def test_no_send_when_webhook_url_empty(self):
         cfg = _config(webhook_url="", webhook_headers={})
-        # FocusWatcher sets client=None when webhook_url is empty
         w = FocusWatcher(cfg, client=None)
         # Should not raise; just log
         w._evaluate_and_sync(_state(True, "Work"))
@@ -210,6 +362,16 @@ class TestQuietFocusNamesFilter:
         w._evaluate_and_sync(_state(True, "Personal"))
         w._evaluate_and_sync(_state(False, ""))
         assert client.send.call_count == 2
+
+    def test_off_payload_not_reused_when_focus_filtered(self):
+        w = _watcher(config=_config(quiet_focus_names=["Sleep", "Work"]))
+        client = w._client
+        w._evaluate_and_sync(_state(True, "Sleep"))
+        w._evaluate_and_sync(_state(False, ""))
+
+        assert client.send.call_count == 1
+        payload = _last_sent_payload(client)
+        assert payload["focus_name"] == "Sleep"
 
 
 # ---------------------------------------------------------------------------
